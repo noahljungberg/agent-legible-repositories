@@ -12,6 +12,9 @@ Events:
                                check and escalate protected-path changes to a
                                person; reserve merges for people.
 
+Two checkouts are judged when they differ: the project the session belongs
+to ($CLAUDE_PROJECT_DIR) and the one the shell is in (the payload's cwd).
+
 Configuration lives in <repo>/.agents/gate/config.json (see README.md).
 Internal errors exit 2, which blocks Stop and PreToolUse in both harnesses;
 a Stop that already retried once is released so a broken gate cannot trap a
@@ -20,6 +23,7 @@ session.
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -69,9 +73,28 @@ def repo_root(cwd):
     return Path(result.stdout.decode().strip()).resolve() if result.returncode == 0 else None
 
 
+def checkouts(payload):
+    """The checkouts to judge: the session's project first, the shell's last."""
+    found = []
+    for directory in (os.environ.get('CLAUDE_PROJECT_DIR'), payload.get('cwd') or '.'):
+        root = repo_root(directory) if directory else None
+        if root and root not in found:
+            found.append(root)
+    return found
+
+
 def head(root):
     result = git(root, 'rev-parse', '--verify', '-q', 'HEAD', check=False)
     return result.stdout.decode().strip() if result.returncode == 0 else None
+
+
+def base_commit(root, config):
+    """Where this branch left the base branch; None if no base branch resolves."""
+    for ref in ([config['base_ref']] if config['base_ref'] else []) + list(BASE_REFS):
+        result = git(root, 'merge-base', 'HEAD', ref, check=False)
+        if result.returncode == 0:
+            return result.stdout.decode().strip()
+    return None
 
 
 def names(result):
@@ -162,11 +185,12 @@ def baseline(root):
     return {'head': head(root), 'ids': blob_ids(root, dirty), 'stop_blocks': 0}
 
 
-def load_state(root, path):
+def load_state(root, path, config):
     if path.is_file():
         return json.loads(path.read_text(encoding='utf8'))
-    # No baseline (hooks installed mid-session): judge everything since HEAD.
-    return {'head': head(root), 'ids': {}, 'stop_blocks': 0}
+    # No baseline (hooks installed mid-session, or work moved to another
+    # worktree): judge the whole branch, so work already committed still counts.
+    return {'head': base_commit(root, config) or head(root), 'ids': {}, 'stop_blocks': 0}
 
 
 def changed_paths(root, state):
@@ -225,13 +249,14 @@ def subagent_report(payload):
     return '\n'.join(parts)
 
 
-def handle_start(root, payload, event):
-    path = state_path(root, payload)
-    with locked(path):
-        if event == 'SubagentStart' or payload.get('source') in {'startup', 'clear'} or not path.exists():
-            save(path, baseline(root))
-        prune(path.parent, path)
-    config = load_config(root)
+def handle_start(roots, payload, event):
+    for root in roots:
+        path = state_path(root, payload)
+        with locked(path):
+            if event == 'SubagentStart' or payload.get('source') in {'startup', 'clear'} or not path.exists():
+                save(path, baseline(root))
+            prune(path.parent, path)
+    config = load_config(roots[0])
     lines = [
         'A completion gate is active in this repository. Load the completion-gate skill before code changes.',
         'If you change files, end your final message with: ' + ', '.join(config['receipt']),
@@ -245,35 +270,47 @@ def handle_start(root, payload, event):
     print(json.dumps({'hookSpecificOutput': {'hookEventName': event, 'additionalContext': '\n'.join(lines)}}))
 
 
-def handle_stop(root, payload, harness):
+def owed(root, payload):
+    """What one checkout still owes at Stop: None, 'released', or the block's details."""
     config = load_config(root)
     path = state_path(root, payload)
     with locked(path):
-        state = load_state(root, path)
+        state = load_state(root, path, config)
         changed = changed_paths(root, state)
         if not changed:
             state['stop_blocks'] = 0
             save(path, state)
-            return
+            return None
         missing = missing_fields(payload.get('last_assistant_message'), config['receipt'])
         if missing and payload.get('hook_event_name') == 'SubagentStop':
             # Some harnesses deliver a subagent's report outside its last message.
             missing = missing_fields(subagent_report(payload), config['receipt'])
         if not missing:
             save(path, baseline(root))  # The receipt covers everything so far.
-            return
+            return None
         state['stop_blocks'] = state.get('stop_blocks', 0) + 1
         if state['stop_blocks'] > config['max_stop_blocks']:
-            state['stop_blocks'] = 0
-            save(path, state)
-            if harness == 'claude':
-                print(json.dumps({'systemMessage': 'Completion gate: the agent finished without a verification receipt.'}))
-            return
+            # Asked enough. Start over from here, so these changes (which may
+            # be someone else's) are not asked about again on every later turn.
+            save(path, baseline(root))
+            return 'released'
         save(path, state)
+    return {'changed': changed, 'missing': missing, 'receipt': config['receipt']}
+
+
+def handle_stop(roots, payload, harness):
+    results = [(root, owed(root, payload)) for root in roots]
+    blocks = [(root, result) for root, result in results if isinstance(result, dict)]
+    if not blocks:
+        if harness == 'claude' and any(result == 'released' for _, result in results):
+            print(json.dumps({'systemMessage': 'Completion gate: the agent finished without a verification receipt.'}))
+        return
+    # Paths outside the session's project are shown with their checkout.
+    changed = [p if root == roots[0] else f'{root}/{p}' for root, block in blocks for p in block['changed']]
     shown = ', '.join(changed[:10]) + (f' and {len(changed) - 10} more' if len(changed) > 10 else '')
     print(json.dumps({'decision': 'block', 'reason': (
-        f"Completion gate: you changed {shown}, but your final message is missing {', '.join(missing)}. "
-        'End with one line per field: ' + ' '.join(f'{f} <...>' for f in config['receipt']) + '. '
+        f"Completion gate: you changed {shown}, but your final message is missing {', '.join(blocks[0][1]['missing'])}. "
+        'End with one line per field: ' + ' '.join(f'{f} <...>' for f in blocks[0][1]['receipt']) + '. '
         'Report anything you could not verify under UNVERIFIED instead of omitting it.'
     )}))
 
@@ -308,13 +345,11 @@ def protected_changes(root, config):
     """Protected paths changed on this branch; None if no base branch resolves."""
     if not config['protected']:
         return []
-    for ref in ([config['base_ref']] if config['base_ref'] else []) + list(BASE_REFS):
-        result = git(root, 'merge-base', 'HEAD', ref, check=False)
-        if result.returncode == 0:
-            base = result.stdout.decode().strip()
-            paths = names(git(root, 'diff', '--no-renames', '--name-only', '-z', base)) | dirty_paths(root)
-            return sorted(p for p in paths if any(fnmatch.fnmatch(p, g) for g in config['protected']))
-    return None
+    base = base_commit(root, config)
+    if base is None:
+        return None
+    paths = names(git(root, 'diff', '--no-renames', '--name-only', '-z', base)) | dirty_paths(root)
+    return sorted(p for p in paths if any(fnmatch.fnmatch(p, g) for g in config['protected']))
 
 
 def tail(output, lines=40):
@@ -363,15 +398,15 @@ def main(argv):
     payload = json.load(sys.stdin)
     event = payload.get('hook_event_name')
     try:
-        root = repo_root(payload.get('cwd') or '.')
-        if root is None:
+        roots = checkouts(payload)
+        if not roots:
             return 0
         if event in {'SessionStart', 'SubagentStart'}:
-            handle_start(root, payload, event)
+            handle_start(roots, payload, event)
         elif event in {'Stop', 'SubagentStop'}:
-            handle_stop(root, payload, harness)
+            handle_stop(roots, payload, harness)
         elif event == 'PreToolUse':
-            handle_pre_tool(root, payload, harness)
+            handle_pre_tool(roots[-1], payload, harness)  # a pull request comes from where the shell is
         return 0
     except Exception as error:
         message = f'Completion gate error: {type(error).__name__}: {error}'
@@ -388,9 +423,12 @@ def self_test():
     script = Path(__file__).resolve()
     safe = ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null']
 
-    def hook(harness, payload):
+    def hook(harness, payload, project=None):
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'}
+        if project:
+            env['CLAUDE_PROJECT_DIR'] = str(project)
         result = subprocess.run([sys.executable, '-I', str(script), '--harness', harness],
-                                input=json.dumps(payload).encode(), capture_output=True, timeout=60)
+                                input=json.dumps(payload).encode(), capture_output=True, timeout=60, env=env)
         out = result.stdout.decode().strip()
         return result.returncode, (json.loads(out) if out else None), result.stderr.decode()
 
@@ -450,6 +488,7 @@ def self_test():
         for _ in range(DEFAULTS['max_stop_blocks'] - 1):
             assert hook('claude', stop)[1]['decision'] == 'block'
         assert 'systemMessage' in hook('claude', stop)[1], 'block cap releases the agent'
+        assert hook('claude', stop)[1] is None, 'released changes are not asked about again'
         hook('claude', {**stop, 'last_assistant_message': receipt})
 
         sub = {**base, 'agent_id': 'a1'}
@@ -507,6 +546,25 @@ def self_test():
         git(root, *safe, 'commit', '-q', '-m', 'first')
         out = hook('claude', {**empty, 'hook_event_name': 'Stop', 'last_assistant_message': 'done'})[1]
         assert out and 'f.txt' in out['reason'], 'first commit in a new repository counts'
+
+    with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as other:
+        root = new_repo(directory)
+        (root / 'f.txt').write_text('base\n')
+        git(root, 'add', '.')
+        git(root, *safe, 'commit', '-q', '-m', 'base')
+        git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        tree = Path(other).resolve() / 'tree'
+        git(root, 'worktree', 'add', '-q', '-b', 'work', str(tree))
+        hook('claude', {'session_id': 's3', 'cwd': str(root), 'hook_event_name': 'SessionStart', 'source': 'startup'}, project=root)
+        away = {'session_id': 's3', 'cwd': str(tree), 'hook_event_name': 'Stop', 'last_assistant_message': 'done'}
+        (tree / 'f.txt').write_text('committed in the worktree\n')
+        git(tree, *safe, 'commit', '-q', '-am', 'work')
+        out = hook('claude', away, project=root)[1]
+        assert out and f'{tree}/f.txt' in out['reason'], 'no baseline: commits on the branch count'
+        hook('claude', {**away, 'last_assistant_message': receipt}, project=root)
+        (root / 'f.txt').write_text('edited in the project\n')
+        out = hook('claude', away, project=root)[1]
+        assert out and 'f.txt' in out['reason'] and str(tree) not in out['reason'], 'the project counts wherever the shell is'
     print('completion gate self-test passed')
 
 
